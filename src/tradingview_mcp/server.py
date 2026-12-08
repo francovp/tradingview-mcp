@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import re
 from typing import Optional
 
 # Eagerly import pandas on the main thread. Several tools route through
@@ -24,6 +25,7 @@ from typing import Optional
 import pandas  # noqa: F401
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 
 # ── Service imports ────────────────────────────────────────────────────────────
@@ -114,8 +116,27 @@ except ImportError:
 
 # ── MCP server instance ────────────────────────────────────────────────────────
 
+def _render_transport_security() -> TransportSecuritySettings | None:
+    """Extend the SDK loopback defaults only for Render's exact public host."""
+    host = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip().lower()
+    if not host:
+        return None
+    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.onrender\.com", host):
+        raise ValueError("RENDER_EXTERNAL_HOSTNAME must be a single Render hostname")
+
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*", host, f"{host}:443"],
+        allowed_origins=[
+            "http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*",
+            f"https://{host}", f"https://{host}:443",
+        ],
+    )
+
+
 mcp = FastMCP(
     name="TradingView Multi-Market Screener",
+    transport_security=_render_transport_security(),
     instructions=(
         "Multi-market screener backed by TradingView. "
         "Supports crypto exchanges (KuCoin, Binance, Bybit, MEXC, etc.), stock markets "

@@ -513,3 +513,25 @@ MIT License — see [LICENSE](https://github.com/atilaahmettaner/tradingview-mcp
 ---
 
 *Disclaimer: This tool is for educational and research purposes only. It does not constitute financial advice. Always do your own research before making investment decisions.*
+
+## Fork compatibility and upstream TradingMCP 1.0
+
+This fork keeps the root `tradingview-mcp` command and its existing MCP tool
+names for deployments and clients such as cabros-bot. On Render the legacy
+command still binds to `PORT`; it automatically allows the exact
+`RENDER_EXTERNAL_HOSTNAME` for Streamable HTTP without disabling the SDK's
+host/origin validation. No extra Render environment variable is required.
+
+Upstream TradingMCP 1.0 lives in [`upstream/tradingmcp/`](upstream/tradingmcp/README.md)
+with its own package and lockfile. Try it independently:
+
+```bash
+cd upstream/tradingmcp
+uv sync --python 3.11 --frozen
+uv run --python 3.11 --frozen tradingmcp
+```
+
+The upstream command is not a drop-in replacement for the root deployment.
+It removes TradingView-backed tools including `coin_analysis`,
+`multi_timeframe_analysis`, and `volume_breakout_scanner`. Migrate clients
+before changing the existing Render start command.
