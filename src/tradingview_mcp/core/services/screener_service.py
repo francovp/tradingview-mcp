@@ -34,7 +34,14 @@ from tradingview_mcp.core.utils.validators import (
 )
 
 # Resilience layer (does not require tradingview_ta; safe to import unconditionally).
-from tradingview_mcp.core.services.screener_provider import _scan_with_retry, humanize_upstream_error
+from tradingview_mcp.core.services.screener_provider import (
+    _scan_with_retry,
+    humanize_upstream_error,
+    resilient_multi_timeframe_analysis,
+    resilient_scan_columns,
+    ta_call,
+    ta_call_time_left,
+)
 
 try:
     # Patched: route through resilience layer (retry + 60s TTL cache).
@@ -88,21 +95,18 @@ def _batch_budget_s() -> float:
         return 30.0
 
 
-def _fill_skipped_tfs(
-    tf_results: dict, all_timeframes: list, reason: str
-) -> None:
-    """Mark every timeframe not yet in ``tf_results`` as skipped.
-
-    Used by the multi-timeframe loop after fast-fail trips so the response
-    explicitly distinguishes "we tried and got an error" from "we never
-    asked because we bailed early".
-    """
-    for tf in all_timeframes:
-        if tf not in tf_results:
-            tf_results[tf] = {"error": f"skipped: {reason}"}
-
-
 # ── Bollinger / trending fetchers ──────────────────────────────────────────────
+
+# The only indicator columns the whole-exchange scans read: compute_metrics
+# (open, close, SMA20, BB bands), the IndicatorMap in every row, and the
+# squeeze filter (EMA50, RSI).
+_SCAN_COLUMNS = ["open", "close", "SMA20", "BB.upper", "BB.lower", "EMA50", "RSI", "volume"]
+
+# Symbols per scanner request. The biggest coinlist (nasdaq, ~5,000 tickers)
+# fits in one, so an exchange scan is a single request where it used to be
+# up to 25 batches of 200.
+_SCAN_CHUNK = 5000
+
 
 def fetch_bollinger_analysis(
     exchange: str,
@@ -111,7 +115,7 @@ def fetch_bollinger_analysis(
     bbw_filter: float = None,
 ) -> List[Row]:
     """
-    Fetch analysis using tradingview_ta with Bollinger Band squeeze logic.
+    Fetch Bollinger Band squeeze candidates for a whole exchange.
 
     Args:
         exchange:   Exchange identifier (e.g. KUCOIN, BINANCE, EGX).
@@ -122,10 +126,10 @@ def fetch_bollinger_analysis(
     Returns:
         List of Row dicts sorted by changePercent descending.
     """
-    if not _TA_AVAILABLE:
+    if not _SCREENER_AVAILABLE:
         raise ScreenerServiceError(
             ErrorCode.DEPENDENCY_MISSING,
-            "tradingview_ta is missing; run `uv sync`.",
+            "tradingview-screener is missing; run `uv sync`.",
             retryable=False,
         )
 
@@ -137,22 +141,18 @@ def fetch_bollinger_analysis(
             exchange=exchange, retryable=False,
         )
 
-    # Scan the FULL symbol list in batches. The old `symbols[: limit * 2]`
-    # truncation meant only the alphabetical head of the exchange was ever
-    # screened — on EGX (292 names, sorted) mid-alphabet symbols could never
-    # appear in squeeze results regardless of their setups.
+    # Scan the FULL symbol list. The old `symbols[: limit * 2]` truncation
+    # meant only the alphabetical head of the exchange was ever screened — on
+    # EGX (292 names, sorted) mid-alphabet symbols could never appear in
+    # squeeze results regardless of their setups.
     screener = EXCHANGE_SCREENER.get(exchange, "crypto")
     analysis: dict = {}
-    batch_errors = 0
-    batch_size = 200
-    for i in range(0, len(symbols), batch_size):
-        batch = symbols[i : i + batch_size]
+    for i in range(0, len(symbols), _SCAN_CHUNK):
+        batch = symbols[i : i + _SCAN_CHUNK]
         try:
-            analysis.update(
-                get_multiple_analysis(screener=screener, interval=timeframe, symbols=batch)
-            )
+            analysis.update(resilient_scan_columns(screener, timeframe, batch, _SCAN_COLUMNS))
         except Exception:
-            batch_errors += 1
+            continue
     if not analysis:
         raise ScreenerServiceError(
             ErrorCode.UPSTREAM_ERROR,
@@ -161,11 +161,8 @@ def fetch_bollinger_analysis(
         )
 
     rows: List[Row] = []
-    for key, value in analysis.items():
+    for key, indicators in analysis.items():
         try:
-            if value is None:
-                continue
-            indicators = value.indicators
             metrics = compute_metrics(indicators)
             if not metrics or metrics.get("bbw") is None:
                 continue
@@ -206,7 +203,8 @@ def fetch_trending_analysis(
     sort: str = "desc",
 ) -> List[Row]:
     """
-    Fetch trending coins across all available symbols in batches of 200.
+    Fetch trending coins across all available symbols, one scanner request
+    per ``_SCAN_CHUNK`` symbols (a single request for every shipped coinlist).
 
     Args:
         exchange:      Exchange identifier.
@@ -222,10 +220,10 @@ def fetch_trending_analysis(
     Returns:
         List of Row dicts sorted by changePercent in the requested order.
     """
-    if not _TA_AVAILABLE:
+    if not _SCREENER_AVAILABLE:
         raise ScreenerServiceError(
             ErrorCode.DEPENDENCY_MISSING,
-            "tradingview_ta is missing; run `uv sync`.",
+            "tradingview-screener is missing; run `uv sync`.",
             retryable=False,
         )
 
@@ -238,7 +236,7 @@ def fetch_trending_analysis(
         )
 
     screener = EXCHANGE_SCREENER.get(exchange, "crypto")
-    batch_size = 200
+    batch_size = _SCAN_CHUNK
     all_coins: List[Row] = []
 
     batches_attempted = 0
@@ -273,7 +271,7 @@ def fetch_trending_analysis(
         batch = symbols[i : i + batch_size]
         batches_attempted += 1
         try:
-            analysis = get_multiple_analysis(screener=screener, interval=timeframe, symbols=batch)
+            analysis = resilient_scan_columns(screener, timeframe, batch, _SCAN_COLUMNS)
             consecutive_failures = 0  # Reset on any success.
         except Exception as exc:
             batches_failed += 1
@@ -308,11 +306,8 @@ def fetch_trending_analysis(
                 break
             continue
 
-        for key, value in analysis.items():
+        for key, indicators in analysis.items():
             try:
-                if value is None:
-                    continue
-                indicators = value.indicators
                 metrics = compute_metrics(indicators)
                 if not metrics or metrics.get("bbw") is None:
                     continue
@@ -706,6 +701,25 @@ def symbol_not_found_error(symbol: str, exchange: str, **context: Any) -> dict:
     )
 
 
+def _mark_delayed(result: dict, age_s: float, atr_missing: bool) -> None:
+    """Label a coin_analysis answer served from the stale cache.
+
+    TradingView refused (or didn't answer) the live request, so
+    ``"timestamp": "real-time"`` would be untrue; on the hosted server these
+    answers were up to an hour old and said "real-time"."""
+    minutes = max(1, round(age_s / 60))
+    note = (
+        f"TradingView didn't give this server live data just now, so these are the last "
+        f"values it served for this symbol and timeframe, from about {minutes} min ago. "
+        f"Ask again in a minute or two for live values."
+    )
+    if atr_missing:
+        note += " ATR, and anything computed from it, is left out until then."
+    result["timestamp"] = "delayed"
+    result["data_age_seconds"] = int(age_s)
+    result["data_note"] = note
+
+
 def analyze_coin(
     symbol: str,
     exchange: str,
@@ -742,7 +756,11 @@ def analyze_coin(
     screener = resolve_screener_for_symbol(full_symbol, exchange)
 
     try:
-        analysis = get_multiple_analysis(screener=screener, interval=timeframe, symbols=[full_symbol])
+        # One time budget for the whole call (TRADINGVIEW_MCP_TA_DEADLINE_S),
+        # and word back when the answer came from the stale cache.
+        with ta_call() as call:
+            analysis = get_multiple_analysis(screener=screener, interval=timeframe, symbols=[full_symbol])
+        stale_age_s = call["stale_age_s"]
 
         if full_symbol not in analysis or analysis[full_symbol] is None:
             if _allow_venue_fallback:
@@ -767,10 +785,14 @@ def analyze_coin(
         # tradingview_ta omits the ATR column from its analysis payload, leaving
         # downstream consumers (stop-loss sizing, trade quality, volatility
         # scoring) with a None they can't act on. Pull it from the screener
-        # endpoint as a best-effort augmentation.
-        if indicators.get("ATR") is None:
+        # endpoint as a best-effort augmentation. Not for a stale answer:
+        # TradingView just refused the live request, and a live ATR next to
+        # minutes-old indicators would mix two moments.
+        if indicators.get("ATR") is None and stale_age_s is None:
             from tradingview_mcp.core.services.screener_provider import fetch_atr_for_ticker
-            atr_value = fetch_atr_for_ticker(full_symbol, screener, timeframe)
+            atr_value = fetch_atr_for_ticker(
+                full_symbol, screener, timeframe, timeout=ta_call_time_left(call, 10.0)
+            )
             if atr_value is not None:
                 indicators["ATR"] = atr_value
         metrics = compute_metrics(indicators)
@@ -814,7 +836,7 @@ def analyze_coin(
                         trade_data["trade_quality"] = quality["quality"]
                         trade_data["trade_notes"] = quality["notes"]
 
-        return {
+        result = {
             "symbol": full_symbol,
             "exchange": exchange,
             "timeframe": timeframe,
@@ -856,6 +878,9 @@ def analyze_coin(
             },
             **trade_data,
         }
+        if stale_age_s is not None:
+            _mark_delayed(result, stale_age_s, atr_missing=indicators.get("ATR") is None)
+        return result
     except Exception as exc:
         # Transient upstream outages (TradingView's 30-90s empty-body cliffs)
         # dominate this path — signal machine-readable retryability so agents
@@ -1092,7 +1117,10 @@ def run_multi_timeframe_analysis(
     """
     Multi-timeframe alignment analysis (Weekly → Daily → 4H → 1H → 15m).
 
-    Runs analysis across 5 timeframes and computes a directional consensus.
+    Fetches all 5 timeframes in ONE scanner request (see
+    resilient_multi_timeframe_analysis) and computes a directional consensus.
+    Raises ScreenerServiceError (UPSTREAM_ERROR / NO_DATA) when no timeframe
+    has data, rather than reporting an outage as a "mixed" market.
 
     Args:
         symbol:   Full symbol string with exchange prefix (e.g. 'KUCOIN:BTCUSDT').
@@ -1126,107 +1154,72 @@ def run_multi_timeframe_analysis(
         "15m": "15-Min (Execution)",
     }
 
+    try:
+        analyses = resilient_multi_timeframe_analysis(screener, symbol, timeframes)
+    except Exception as exc:
+        # The one request kept failing and nothing usable was cached, so no
+        # timeframe has data. Say so: an all-failed loop used to fall through
+        # to "MIXED/RANGING - HOLD/NO TRADE", an outage dressed as analysis.
+        raise ScreenerServiceError(
+            ErrorCode.UPSTREAM_ERROR,
+            humanize_upstream_error(exc),
+            symbol=symbol,
+            retryable=True,
+        ) from exc
+
     tf_results: dict = {}
     # (timeframe, bias) pairs recorded together at the success site. Keeping
     # them paired matters: a bare score list zipped against the full
     # `timeframes` later misattributes every score after a failed timeframe
-    # (1W errors → 1D's score reported under the "1W" key, and so on).
+    # (1W errors -> 1D's score reported under the "1W" key, and so on).
     alignment_scores: list[tuple[str, int]] = []
 
-    # Fast-fail guards: 5 timeframes × (~5s retries + 15s cooldown) ≈ 100s
-    # when upstream cliffs. Bail after N consecutive failures, or when the
-    # wall-clock budget is gone, so the tool returns in bounded time with
-    # whatever timeframes did succeed (or an error envelope on zero success).
-    max_consec = _batch_max_consecutive_fails()
-    budget_s = _batch_budget_s()
-    started_at = _time.time()
-    consecutive_failures = 0
-    aborted_remaining: list[str] = []
-
     for tf in timeframes:
-        # Wall-clock guard.
-        if (_time.time() - started_at) >= budget_s:
-            aborted_remaining = [t for t in timeframes if t not in tf_results]
-            try:
-                print(
-                    f"[tradingview_mcp] run_multi_timeframe_analysis aborted: "
-                    f"wall-clock budget ({budget_s:.0f}s) exhausted; "
-                    f"skipped: {aborted_remaining}",
-                    file=sys.stderr,
-                )
-            except Exception:
-                pass
-            for skip_tf in aborted_remaining:
-                tf_results[skip_tf] = {"error": "skipped: wall-clock budget exhausted"}
-            break
+        data = analyses.get(tf)
+        if data is None:
+            # The scanner answered but has no data for this timeframe
+            # (illiquid or newly-listed symbol).
+            tf_results[tf] = {"error": f"No data for {tf}"}
+            continue
 
-        try:
-            analysis = get_multiple_analysis(screener=screener, interval=tf, symbols=[symbol])
-            if symbol not in analysis or analysis[symbol] is None:
-                # Upstream responded but has no data for this tf (illiquid or
-                # newly-listed symbol). This is NOT an upstream cliff, so it
-                # must not count toward the consecutive-failure bail — a real
-                # response proves upstream is up, so reset the counter.
-                tf_results[tf] = {"error": f"No data for {tf}"}
-                consecutive_failures = 0
-                continue
-            consecutive_failures = 0  # Reset on real success.
+        # Copy before mutating: the analysis may come from the provider's
+        # TTL cache. ATR arrived in the same request, per timeframe.
+        indicators = dict(data.indicators)
+        metrics = compute_metrics(indicators)
+        extended = extract_extended_indicators(indicators)
+        tf_context = analyze_timeframe_context(indicators, tf)
 
-            data = analysis[symbol]
-            # Copy before mutating — the dict may be shared via the provider's
-            # TTL cache (see analyze_coin).
-            indicators = dict(data.indicators)
-            # Backfill ATR per-timeframe — the ATR column on the scanner is
-            # resolution-suffixed, so we cannot share the response across the
-            # 5 timeframes. One POST per timeframe is acceptable (5 total)
-            # because run_multi_timeframe_analysis is a single-symbol path.
-            if indicators.get("ATR") is None:
-                from tradingview_mcp.core.services.screener_provider import fetch_atr_for_ticker
-                atr_value = fetch_atr_for_ticker(symbol, screener, tf)
-                if atr_value is not None:
-                    indicators["ATR"] = atr_value
-            metrics = compute_metrics(indicators)
-            extended = extract_extended_indicators(indicators)
-            tf_context = analyze_timeframe_context(indicators, tf)
+        bias_num = 1 if tf_context["bias"] == "Bullish" else -1 if tf_context["bias"] == "Bearish" else 0
+        alignment_scores.append((tf, bias_num))
 
-            bias_num = 1 if tf_context["bias"] == "Bullish" else -1 if tf_context["bias"] == "Bearish" else 0
-            alignment_scores.append((tf, bias_num))
+        tf_results[tf] = {
+            "label": tf_labels.get(tf, tf),
+            "bias": tf_context["bias"],
+            "bias_reasons": tf_context["bias_reasons"],
+            "key_indicators": tf_context["key_indicators_for_timeframe"],
+            "advice": tf_context["advice"],
+            "price": metrics.get("price") if metrics else None,
+            "change_pct": metrics.get("change") if metrics else None,
+            "rsi": extended["rsi"],
+            "macd_crossover": extended["macd"]["crossover"],
+            "ema_trend": {
+                "ema20": extended["ema"].get("ema20"),
+                "ema50": extended["ema"].get("ema50"),
+                "ema200": extended["ema"].get("ema200"),
+            },
+            "volume_signal": extended["volume"]["signal"],
+            "market_structure": extended["market_structure"]["trend"],
+            "trend_strength": extended["market_structure"]["trend_strength"],
+            "momentum_aligned": extended["market_structure"]["momentum_aligned"],
+        }
 
-            tf_results[tf] = {
-                "label": tf_labels.get(tf, tf),
-                "bias": tf_context["bias"],
-                "bias_reasons": tf_context["bias_reasons"],
-                "key_indicators": tf_context["key_indicators_for_timeframe"],
-                "advice": tf_context["advice"],
-                "price": metrics.get("price") if metrics else None,
-                "change_pct": metrics.get("change") if metrics else None,
-                "rsi": extended["rsi"],
-                "macd_crossover": extended["macd"]["crossover"],
-                "ema_trend": {
-                    "ema20": extended["ema"].get("ema20"),
-                    "ema50": extended["ema"].get("ema50"),
-                    "ema200": extended["ema"].get("ema200"),
-                },
-                "volume_signal": extended["volume"]["signal"],
-                "market_structure": extended["market_structure"]["trend"],
-                "trend_strength": extended["market_structure"]["trend_strength"],
-                "momentum_aligned": extended["market_structure"]["momentum_aligned"],
-            }
-        except Exception as exc:
-            tf_results[tf] = {"error": str(exc)}
-            consecutive_failures += 1
-            if consecutive_failures >= max_consec:
-                try:
-                    print(
-                        f"[tradingview_mcp] run_multi_timeframe_analysis aborted: "
-                        f"{consecutive_failures} consecutive timeframe failures "
-                        f"(upstream cliff)",
-                        file=sys.stderr,
-                    )
-                except Exception:
-                    pass
-                _fill_skipped_tfs(tf_results, timeframes, "upstream cliff")
-                break
+    if not alignment_scores:
+        raise ScreenerServiceError(
+            ErrorCode.NO_DATA,
+            f"TradingView has no data for {symbol} on any timeframe. "
+            "Check the symbol and the exchange.",
+            symbol=symbol,
+        )
 
     total_score = sum(s for _, s in alignment_scores)
     all_bullish = all(s > 0 for _, s in alignment_scores) if alignment_scores else False
